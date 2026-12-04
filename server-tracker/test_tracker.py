@@ -1,0 +1,275 @@
+"""Offline protocol regressions. All sockets and HTTP requests are mocked."""
+import importlib.util
+import json
+from pathlib import Path
+import socket
+import unittest
+from unittest.mock import MagicMock, call, patch
+
+
+SPEC = importlib.util.spec_from_file_location("dutymapper_tracker_under_test", Path(__file__).with_name("tracker.py"))
+tracker = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(tracker)
+
+IP, PORT = "158.69.3.22", 25565
+NONCE = "0123456789abcdef"
+PREFIX = b"\xff\xff\xff\xff"
+
+
+def info_line(values):
+    return ("\\" + "\\".join(str(part) for pair in values.items() for part in pair)).encode("latin-1")
+
+
+def packet(header, values, players=()):
+    return PREFIX + header + b"\n" + info_line(values) + b"\n" + b"\n".join(players)
+
+
+def iw4x_info(**overrides):
+    info = {
+        "challenge": NONCE, "gamename": "IW4", "hostname": "^1>XI<^7ShatterpointMW2",
+        "clients": "2", "bots": "10", "sv_maxclients": "18", "gametype": "ftag",
+        "mapname": "mp_afghan", "sv_running": "1", "matchtype": "2",
+        "protocol": "153", "version": "r5510", "fs_game": "mods/shatterpoint",
+    }
+    info.update(overrides)
+    return info
+
+
+def http_response(body):
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = json.dumps(body).encode()
+    return response
+
+
+class AskTests(unittest.TestCase):
+    def test_connects_exact_udp_endpoint_before_sending_and_validates_response(self):
+        sock = MagicMock()
+        wire = packet(b"infoResponse", iw4x_info())
+        sock.recv.return_value = wire
+        with patch.object(tracker.socket, "socket", return_value=sock) as factory, \
+                patch.object(tracker.time, "monotonic", side_effect=[10.0, 10.042]):
+            lines, rtt = tracker.ask(IP, PORT, b"getinfo\n" + NONCE.encode(),
+                                     expected=b"infoResponse", challenge=NONCE)
+        factory.assert_called_once_with(socket.AF_INET, socket.SOCK_DGRAM)
+        # Connected UDP's kernel filtering restricts recv() to this exact source.
+        sock.assert_has_calls([
+            call.settimeout(2.5), call.connect((IP, PORT)),
+            call.send(PREFIX + b"getinfo\n" + NONCE.encode()), call.recv(65535), call.close(),
+        ])
+        sock.recvfrom.assert_not_called()
+        self.assertEqual(lines, wire.split(b"\n"))
+        self.assertEqual(rtt, 42)
+
+    def test_rejects_wrong_response_header_or_missing_prefix(self):
+        for wire in [
+            packet(b"statusResponse", iw4x_info()),
+            packet(b"print", iw4x_info()),
+            packet(b"infoResponse", iw4x_info())[4:],
+            PREFIX + b"infoResponse",
+        ]:
+            with self.subTest(wire=wire[:32]):
+                sock = MagicMock()
+                sock.recv.return_value = wire
+                with patch.object(tracker.socket, "socket", return_value=sock):
+                    result = tracker.ask(IP, PORT, b"getinfo\n" + NONCE.encode(), tries=1,
+                                         expected=b"infoResponse", challenge=NONCE)
+                self.assertEqual(result, (None, None))
+                sock.close.assert_called_once()
+
+    def test_rejects_missing_or_wrong_nonce(self):
+        for returned_nonce in [None, "old-response"]:
+            with self.subTest(nonce=returned_nonce):
+                values = iw4x_info()
+                if returned_nonce is None:
+                    values.pop("challenge")
+                else:
+                    values["challenge"] = returned_nonce
+                sock = MagicMock()
+                sock.recv.return_value = packet(b"infoResponse", values)
+                with patch.object(tracker.socket, "socket", return_value=sock):
+                    result = tracker.ask(IP, PORT, b"getinfo\n" + NONCE.encode(), tries=1,
+                                         expected=b"infoResponse", challenge=NONCE)
+                self.assertEqual(result, (None, None))
+
+    def test_retries_with_fresh_socket_after_mismatched_nonce(self):
+        first, second = MagicMock(), MagicMock()
+        first.recv.return_value = packet(b"infoResponse", iw4x_info(challenge="stale"))
+        second.recv.return_value = packet(b"infoResponse", iw4x_info())
+        with patch.object(tracker.socket, "socket", side_effect=[first, second]):
+            lines, _ = tracker.ask(IP, PORT, b"getinfo\n" + NONCE.encode(),
+                                   expected=b"infoResponse", challenge=NONCE)
+        self.assertEqual(tracker.cvars(lines[1])["challenge"], NONCE)
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+
+    def test_timeout_closes_socket_and_returns_no_response(self):
+        sock = MagicMock()
+        sock.recv.side_effect = socket.timeout()
+        with patch.object(tracker.socket, "socket", return_value=sock):
+            self.assertEqual(tracker.ask(IP, PORT, b"getinfo\n" + NONCE.encode(), tries=1), (None, None))
+        sock.close.assert_called_once()
+
+
+class IW4xHttpTests(unittest.TestCase):
+    def test_exact_bot_flags_preserve_zero_ping_humans(self):
+        roster = [
+            {"name": "Human " + str(i), "score": -2, "ping": 0, "test_client": flag}
+            for i, flag in enumerate([0, "0", False])
+        ] + [
+            {"name": "Bot " + str(i), "score": 5, "ping": 100, "test_client": flag}
+            for i, flag in enumerate([1, "1", True])
+        ]
+        response = http_response({"status": {"gamename": "IW4", "matchtype": "2"}, "players": roster})
+        with patch.object(tracker.urllib.request, "urlopen", return_value=response) as open_url:
+            status, players = tracker.iw4x_http_status(IP, PORT)
+        request = open_url.call_args.args[0]
+        self.assertEqual(request.full_url, f"http://{IP}:{PORT}/info")
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(open_url.call_args.kwargs, {"timeout": 2.5})
+        response.read.assert_called_once_with(262145)
+        self.assertEqual(status["gamename"], "IW4")
+        self.assertEqual([p["bot"] for p in players], [False] * 3 + [True] * 3)
+        self.assertEqual(players[0]["ping"], 0)
+        self.assertEqual(players[0]["score"], -2)
+
+    def test_rejects_wrong_game_missing_bot_flags_and_bad_roster(self):
+        cases = [
+            {"status": {"gamename": "T6"}, "players": []},
+            {"status": {"gamename": "IW4"}, "players": None},
+            {"status": {"gamename": "IW4"}, "players": [{"name": "No flag"}]},
+            {"status": {"gamename": "IW4"}, "players": [{"test_client": "unknown"}]},
+            {"status": {"gamename": "IW4"}, "players": [{"test_client": 2}]},
+            {"status": {"gamename": "IW4"}, "players": [{"test_client": 0}] * 129},
+        ]
+        for body in cases:
+            with self.subTest(body=str(body)[:120]), \
+                    patch.object(tracker.urllib.request, "urlopen", return_value=http_response(body)):
+                with self.assertRaises(ValueError):
+                    tracker.iw4x_http_status(IP, PORT)
+
+    def test_rejects_oversized_http_response(self):
+        response = http_response({})
+        response.read.return_value = b" " * 262145
+        with patch.object(tracker.urllib.request, "urlopen", return_value=response):
+            with self.assertRaisesRegex(ValueError, "too large"):
+                tracker.iw4x_http_status(IP, PORT)
+
+
+class IW4xCheckTests(unittest.TestCase):
+    def run_check(self, info=None, rows=None, http=None, http_error=None):
+        info = iw4x_info() if info is None else info
+        first = (packet(b"infoResponse", info).split(b"\n"), 24) if info else (None, None)
+        second = (rows, 25) if rows else (None, None)
+        with patch.object(tracker.secrets, "token_hex", return_value=NONCE), \
+                patch.object(tracker, "ask", side_effect=[first, second]) as ask, \
+                patch.object(tracker, "iw4x_http_status", return_value=http,
+                             side_effect=http_error) as get_http:
+            report = tracker.check(IP, PORT, "iw4x")
+        return report, ask, get_http
+
+    def test_http_roster_provides_exact_counts_and_metadata(self):
+        report, _, _ = self.run_check(http=({"gamename": "IW4", "matchtype": "2", "mapname": "mp_rust"}, [
+            {"name": "Spectating human", "score": 0, "ping": 0, "bot": False},
+            {"name": "Player", "score": 20, "ping": 55, "bot": False},
+            {"name": "Bot", "score": 4, "ping": 0, "bot": True},
+        ]))
+        self.assertTrue(report["online"])
+        self.assertEqual(report["game"], "iw4x")
+        self.assertEqual(report["info"]["g_humanplayers"], "2")
+        self.assertEqual(report["info"]["iw4x_bots"], "1")
+        self.assertEqual(report["info"]["iw4x_counts_source"], "http")
+        self.assertEqual(report["info"]["mapname"], "mp_rust")
+        self.assertFalse(report["players"][0]["bot"])
+
+    def test_udp_fallback_does_not_subtract_bots_or_spectators(self):
+        report, ask, get_http = self.run_check(http_error=OSError("HTTP disabled"))
+        self.assertTrue(report["online"])
+        self.assertEqual(report["info"]["g_humanplayers"], "2")
+        self.assertEqual(report["info"]["iw4x_bots_and_spectators"], "10")
+        self.assertNotIn("iw4x_bots", report["info"])
+        self.assertEqual(report["info"]["iw4x_counts_source"], "udp")
+        self.assertEqual(report["info"]["sv_hostname"], "^1>XI<^7ShatterpointMW2")
+        self.assertEqual(report["info"]["g_gametype"], "ftag")
+        self.assertEqual(report["players"], [])
+        self.assertEqual(report["rtt_ms"], 24)
+        ask.assert_has_calls([
+            call(IP, PORT, b"getinfo\n" + NONCE.encode(), expected=b"infoResponse", challenge=NONCE),
+            call(IP, PORT, b"getstatus\n" + NONCE.encode(), tries=1, expected=b"statusResponse", challenge=NONCE),
+        ])
+        get_http.assert_called_once_with(IP, PORT)
+
+    def test_valid_udp_status_rows_do_not_use_ping_as_bot_flag(self):
+        rows = packet(b"statusResponse", {"gamename": "IW4", "challenge": NONCE},
+                      [b'0 0 "Zero ping human"', b'-3 65 "Another human"', b'malformed row']).split(b"\n")
+        report, _, _ = self.run_check(rows=rows, http_error=OSError())
+        self.assertEqual(len(report["players"]), 2)
+        self.assertEqual(report["players"][0], {"name": "Zero ping human", "score": 0, "ping": 0, "bot": False})
+        self.assertEqual(report["info"]["g_humanplayers"], "2")
+
+    def test_wrong_game_status_roster_is_ignored_after_valid_getinfo(self):
+        rows = packet(b"statusResponse", {"gamename": "T6"}, [b'1 30 "Wrong game player"']).split(b"\n")
+        report, _, _ = self.run_check(rows=rows, http_error=OSError())
+        self.assertTrue(report["online"])
+        self.assertEqual(report["players"], [])
+
+    def test_wrong_game_or_nonrunning_getinfo_is_offline(self):
+        for values in [iw4x_info(gamename="T6"), iw4x_info(gamename=""),
+                       iw4x_info(sv_running="0"), iw4x_info(matchtype="0"), {}]:
+            with self.subTest(info=values):
+                report, ask, get_http = self.run_check(info=values, http_error=OSError())
+                self.assertEqual(report, {"ip": IP, "port": PORT, "game": "iw4x", "online": False})
+                self.assertEqual(ask.call_count, 1)
+                get_http.assert_not_called()
+
+    def test_http_nonrunning_match_is_offline(self):
+        report, _, _ = self.run_check(http=({"gamename": "IW4", "matchtype": "0"}, []))
+        self.assertFalse(report["online"])
+
+    def test_empty_http_roster_is_online_with_zero_counts(self):
+        report, _, _ = self.run_check(http=({"gamename": "IW4", "matchtype": "2"}, []))
+        self.assertTrue(report["online"])
+        self.assertEqual(report["info"]["g_humanplayers"], "0")
+        self.assertEqual(report["info"]["iw4x_bots"], "0")
+
+
+class CoD4RegressionTests(unittest.TestCase):
+    def test_legacy_banner_signature_remains_stable(self):
+        report = {"online": True, "info": {"mapname": "mp_fallenx", "g_gametype": "ftag",
+                  "sv_hostname": "XI", "g_humanplayers": "2"}, "players": [{}, {}, {}]}
+        expected = (f"{tracker.BANNER_STYLE}|mp_fallenx|ftag|XI", "3|2")
+        self.assertEqual(tracker.looks(report), expected)
+        report["game"] = "cod4"
+        self.assertEqual(tracker.looks(report), expected)
+
+    def test_iw4x_banner_signature_tracks_bot_totals_and_count_source(self):
+        report = {"online": True, "game": "iw4x", "info": {"mapname": "mp_afghan", "g_gametype": "ftag",
+                  "sv_hostname": "XI MW2", "g_humanplayers": "0", "iw4x_bots": "10",
+                  "iw4x_counts_source": "http"}, "players": [{}] * 10}
+        self.assertEqual(tracker.looks(report)[1], "10|0|10|http")
+        report["online"] = False
+        self.assertEqual(tracker.looks(report), (f"{tracker.BANNER_STYLE}|offline", ""))
+
+    def test_existing_cod4_queries_player_rows_and_human_count_remain_supported(self):
+        rows = packet(b"statusResponse", {"sv_hostname": "XI CoD4X", "mapname": "mp_fallenx", "g_gametype": "ftag"},
+                      [b'40 64 "Human"', b'5 0 "Bot"', b'-2 40 "^1Colour player"']).split(b"\n")
+        more = packet(b"infoResponse", {"g_humanplayers": "2"}).split(b"\n")
+        with patch.object(tracker, "ask", side_effect=[(rows, 35), (more, 30)]) as ask, \
+                patch.object(tracker, "check_iw4x") as iw4x:
+            report = tracker.check("158.69.3.22", 28984)
+        ask.assert_has_calls([call("158.69.3.22", 28984, b"getstatus"),
+                              call("158.69.3.22", 28984, b"getinfo xxx", tries=1)])
+        iw4x.assert_not_called()
+        self.assertTrue(report["online"])
+        self.assertEqual(report["info"]["g_humanplayers"], "2")
+        self.assertEqual(len(report["players"]), 3)
+        self.assertEqual(report["players"][2]["score"], -2)
+        self.assertEqual(report["rtt_ms"], 35)
+
+    def test_cod4_timeout_stays_offline(self):
+        with patch.object(tracker, "ask", return_value=(None, None)):
+            self.assertEqual(tracker.check(IP, 28984), {"ip": IP, "port": 28984, "online": False})
+
+
+if __name__ == "__main__":
+    unittest.main()
