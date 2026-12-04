@@ -20,6 +20,7 @@ import concurrent.futures
 import json
 import os
 import re
+import secrets
 import socket
 import sys
 import time
@@ -37,16 +38,23 @@ UA = "dutymapper-server-tracker (+https://github.com/n2nshadow/shadow)"
 PLAYER = re.compile(rb'^(-?\d+) (-?\d+) "(.*)"$')
 
 
-def ask(ip, port, command, timeout=2.5, tries=2):
+def ask(ip, port, command, timeout=2.5, tries=2, expected=None, challenge=None):
     """One UDP query; returns (payload lines, round trip ms) or (None, None)."""
     for _ in range(tries):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(timeout)
         try:
             start = time.monotonic()
-            s.sendto(b"\xff\xff\xff\xff" + command, (ip, port))
-            data, _ = s.recvfrom(65535)
-            return data.split(b"\n"), round((time.monotonic() - start) * 1000)
+            # Connected UDP accepts replies only from this exact game endpoint.
+            s.connect((ip, port))
+            s.send(b"\xff\xff\xff\xff" + command)
+            data = s.recv(65535)
+            lines = data.split(b"\n")
+            if expected and (len(lines) < 2 or lines[0] != b"\xff\xff\xff\xff" + expected):
+                continue
+            if challenge and cvars(lines[1]).get("challenge") != challenge:
+                continue
+            return lines, round((time.monotonic() - start) * 1000)
         except OSError:
             continue
         finally:
@@ -59,7 +67,9 @@ def cvars(line):
     return dict(zip(fields[0::2], fields[1::2]))
 
 
-def check(ip, port):
+def check(ip, port, game="cod4"):
+    if game == "iw4x":
+        return check_iw4x(ip, port)
     lines, rtt = ask(ip, port, b"getstatus")
     if not lines or len(lines) < 2:
         return {"ip": ip, "port": port, "online": False}
@@ -76,6 +86,68 @@ def check(ip, port):
         if "g_humanplayers" in extra:
             info["g_humanplayers"] = extra["g_humanplayers"]
     return {"ip": ip, "port": port, "online": True, "rtt_ms": rtt, "info": info, "players": players}
+
+
+def iw4x_http_status(ip, port):
+    """IW4x's public status endpoint includes spectators and explicit bot flags.
+
+    UDP clients excludes spectators; UDP bots includes them. Only this complete
+    roster can supply exact human/bot totals without mistaking spectators for bots.
+    """
+    req = urllib.request.Request(f"http://{ip}:{port}/info", headers={"User-Agent": UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=2.5) as response:
+        raw = response.read(262145)
+    if len(raw) > 262144:
+        raise ValueError("IW4x status response too large")
+    body = json.loads(raw)
+    status, roster = body.get("status", {}), body.get("players")
+    if status.get("gamename", "").upper() != "IW4" or not isinstance(roster, list) or len(roster) > 128:
+        raise ValueError("Not an IW4x status roster")
+    players = []
+    for player in roster:
+        if not isinstance(player, dict) or player.get("test_client") not in (True, False, 0, 1, "0", "1"):
+            raise ValueError("Incomplete IW4x player data")
+        players.append({"name": str(player.get("name", "")), "score": int(player.get("score", 0)),
+                        "ping": int(player.get("ping", 0)), "bot": player["test_client"] in (True, 1, "1")})
+    return status, players
+
+
+def check_iw4x(ip, port):
+    """Use IW4x identity/challenge checks and retain UDP status if HTTP is disabled."""
+    offline = {"ip": ip, "port": port, "game": "iw4x", "online": False}
+    nonce = secrets.token_hex(8)
+    # IW4x requires a separator after the command, unlike CoD4's bare getstatus.
+    lines, rtt = ask(ip, port, b"getinfo\n" + nonce.encode(), expected=b"infoResponse", challenge=nonce)
+    if not lines or len(lines) < 2:
+        return offline
+    info = cvars(lines[1])
+    if info.get("gamename", "").upper() != "IW4" or info.get("sv_running") == "0" or info.get("matchtype") == "0":
+        return offline
+    status, players = {}, []
+    rows, _ = ask(ip, port, b"getstatus\n" + nonce.encode(), tries=1, expected=b"statusResponse", challenge=nonce)
+    if rows and len(rows) > 1 and cvars(rows[1]).get("gamename", "").upper() == "IW4":
+        status = cvars(rows[1])
+        for row in rows[2:]:
+            match = PLAYER.match(row.strip())
+            if match:
+                players.append({"score": int(match.group(1)), "ping": int(match.group(2)),
+                                "name": match.group(3).decode("latin-1"), "bot": False})
+    status.update({"gamename": "IW4", "sv_hostname": info.get("hostname", status.get("sv_hostname", "")),
+                   "g_gametype": info.get("gametype", status.get("g_gametype", "")),
+                   "mapname": info.get("mapname", ""), "sv_maxclients": info.get("sv_maxclients", "0"),
+                   "g_humanplayers": info.get("clients", "0"),
+                   "iw4x_bots_and_spectators": info.get("bots", "0"), "iw4x_counts_source": "udp"})
+    try:
+        detailed, roster = iw4x_http_status(ip, port)
+        if detailed.get("matchtype") == "0":
+            return offline
+        status.update(detailed)
+        players = roster
+        status.update({"g_humanplayers": str(sum(not p["bot"] for p in players)),
+                       "iw4x_bots": str(sum(p["bot"] for p in players)), "iw4x_counts_source": "http"})
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        pass  # UDP still provides honest availability and active player counts.
+    return {"ip": ip, "port": port, "game": "iw4x", "online": True, "rtt_ms": rtt, "info": status, "players": players}
 
 
 _token = {"value": None, "until": 0.0}
@@ -110,7 +182,10 @@ def looks(rep):
     if not rep["online"]:
         return f"{BANNER_STYLE}|offline", ""
     i = rep["info"]
-    return f"{BANNER_STYLE}|{i.get('mapname', '')}|{i.get('g_gametype', '')}|{i.get('sv_hostname', '')}", f"{len(rep['players'])}|{i.get('g_humanplayers', '')}"
+    counts = f"{len(rep['players'])}|{i.get('g_humanplayers', '')}"
+    if rep.get("game") == "iw4x":
+        counts += f"|{i.get('iw4x_bots', '')}|{i.get('iw4x_counts_source', '')}"
+    return f"{BANNER_STYLE}|{i.get('mapname', '')}|{i.get('g_gametype', '')}|{i.get('sv_hostname', '')}", counts
 
 
 def stamp(iso):
@@ -153,7 +228,7 @@ def main():
         if n:  # a steady minute apart, however long the drawing took
             time.sleep(max(0.0, start + n * GAP - time.monotonic()))
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-            reports = list(pool.map(lambda s: check(s["ip"], int(s["port"])), servers))
+            reports = list(pool.map(lambda s: check(s["ip"], int(s["port"]), s.get("game", "cod4")), servers))
         for rep in reports:
             state = f"{len(rep['players'])} connected, {rep['info'].get('mapname')}" if rep["online"] else "no answer"
             print(f"[{n + 1}/{ROUNDS}] {rep['ip']}:{rep['port']}: {state}")
@@ -185,4 +260,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
