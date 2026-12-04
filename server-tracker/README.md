@@ -47,3 +47,26 @@ This asks the servers and prints what it heard, without posting anything.
 
 GitHub switches off scheduled workflows in repos that go 60 days without a commit. Every 50 days
 the workflow updates `keepalive.txt` to keep itself running.
+
+## IW4x / Modern Warfare 2
+
+Choose IW4x when adding an MW2 server under Admin → Servers. The target list includes
+the game so the checker can use the correct query protocol. CoD4 servers keep their
+existing handling.
+
+IW4x replies are checked against the queried UDP endpoint and a random challenge.
+The checker reads getinfo and getstatus (including the required command separator),
+then uses the public HTTP /info endpoint on the same port when available for exact
+human/bot counts. If TCP status is unavailable, UDP still supplies live status, map
+and active players; its combined bots/spectators count is shown separately.
+
+The tracker labels MW2 separately and never attaches a CoD4 map link or image just
+because a map filename matches. Status history and banners use the same signed
+reporting workflow as the existing trackers.
+
+Run the mocked protocol regression checks without network access:
+
+```
+cd server-tracker
+python -m unittest test_tracker -v
+```
