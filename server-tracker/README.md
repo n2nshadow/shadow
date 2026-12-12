@@ -78,6 +78,16 @@ specified UDP endpoint with Quake3-style getstatus, then getinfo where available
 and validates response headers and any returned game identity. An unanswered
 server is reported offline and continues to be checked by the existing workflow.
 
+The XI BO2 server blocks non-local getstatus/getinfo queries. For the registered
+158.69.3.22:28962 endpoint, the checker first reads the public status-only snapshot
+at `https://panel.xtremeidiots.net/server-status/bo2.json`. XI's existing loopback
+relay obtains the actual game response; a restricted service refreshes the JSON
+every 30 seconds. Only public game fields and the returned player roster are
+included. RCON, the private admin interface, keys and raw getinfo fields are never
+exposed. The checker pins the URL/address, refuses redirects and oversized or
+malformed snapshots, and rejects snapshots older than 90 seconds. Generic T6
+servers retain direct UDP querying. Final reports still require GitHub OIDC.
+
 The site keeps BO2 artwork and future map files separate from CoD4 and IW4x.
 The BO2 game section is `/clients/t6`; custom map downloads are not enabled yet.
 

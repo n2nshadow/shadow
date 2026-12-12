@@ -291,6 +291,7 @@ class T6CheckTests(unittest.TestCase):
                 sock.recv.return_value = packet(header, values, roster)
         with patch.object(tracker.socket, "socket", side_effect=sockets) as factory, \
                 patch.object(tracker.secrets, "token_hex", return_value=NONCE), \
+                patch.object(tracker, "t6_snapshot", return_value=None), \
                 patch.object(tracker.urllib.request, "urlopen", side_effect=AssertionError("T6 must not use HTTP")):
             report = tracker.check(ip, T6_PORT, "t6")
         return report, sockets, factory
@@ -441,6 +442,142 @@ class T6CheckTests(unittest.TestCase):
         connected = tracker.looks(report)[1]
         report["info"]["g_humanplayers"] = "2"
         self.assertNotEqual(tracker.looks(report)[1], connected)
+
+
+class T6SnapshotTests(unittest.TestCase):
+    NOW = 1797033600
+    URL = "https://panel.xtremeidiots.net/server-status/bo2.json"
+
+    def snapshot(self, **overrides):
+        body = {
+            "schema": 1, "game": "t6", "address": f"{IP}:{T6_PORT}",
+            "checked_at": tracker.datetime.fromtimestamp(self.NOW, tracker.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "online": True, "rtt_ms": 3,
+            "info": {"gamename":"PT6MP", "sv_hostname":">XI< SHATTERPOINT", "mapname":"mp_skate",
+                     "g_gametype":"tdm", "sv_maxclients":"18", "fs_game":"mods/xi_shatterpoint",
+                     "t6_clients":"10", "t6_counts_source":"local-relay"},
+            "players": [{"name":f"Player {i}", "score":i, "ping":50 if i < 2 else 0} for i in range(10)],
+        }
+        body.update(overrides)
+        return body
+
+    def read_snapshot(self, body=None, raw=None, final_url=None, status=200, now=None):
+        response = http_response(self.snapshot() if body is None else body)
+        if raw is not None:
+            response.read.return_value = raw
+        response.geturl.return_value = self.URL if final_url is None else final_url
+        response.getcode.return_value = status
+        opener = MagicMock()
+        opener.open.return_value = response
+        with patch.object(tracker.urllib.request, "build_opener", return_value=opener) as build, \
+                patch.object(tracker.time, "time", return_value=self.NOW if now is None else now):
+            report = tracker.t6_snapshot(IP, T6_PORT)
+        return report, opener, response, build
+
+    def test_observed_local_relay_shape_preserves_unknown_human_bot_split(self):
+        body = self.snapshot()
+        body["info"].update({"seckey":"must-not-escape", "secid":"must-not-escape", "hostaddr":"must-not-escape"})
+        report, opener, response, build = self.read_snapshot(body)
+        self.assertTrue(report["online"])
+        self.assertEqual(report["rtt_ms"], 3)
+        self.assertEqual(report["info"]["mapname"], "mp_skate")
+        self.assertEqual(report["info"]["t6_clients"], "10")
+        self.assertEqual(report["info"]["t6_counts_source"], "local-relay")
+        self.assertEqual(len(report["players"]), 10)
+        for key in ("g_humanplayers", "t6_bots", "seckey", "secid", "hostaddr"):
+            self.assertNotIn(key, report["info"])
+        self.assertFalse(any("bot" in player for player in report["players"]))
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, self.URL)
+        self.assertEqual(opener.open.call_args.kwargs, {"timeout":2.5})
+        response.read.assert_called_once_with(65537)
+        self.assertIsInstance(build.call_args.args[0], tracker.T6NoRedirect)
+
+    def test_snapshot_precedes_udp_and_fresh_offline_is_authoritative(self):
+        for report in [self.read_snapshot()[0], self.read_snapshot(self.snapshot(online=False, info=None, players=None))[0]]:
+            with self.subTest(online=report["online"]), \
+                    patch.object(tracker, "t6_snapshot", return_value=report), \
+                    patch.object(tracker, "ask", side_effect=AssertionError("fresh snapshot does not need UDP")):
+                self.assertEqual(tracker.check(IP, T6_PORT, "t6"), report)
+
+    def test_other_addresses_have_no_snapshot_or_http_request(self):
+        with patch.object(tracker.urllib.request, "build_opener", side_effect=AssertionError("not pinned")):
+            self.assertIsNone(tracker.t6_snapshot("192.0.2.5", T6_PORT))
+            self.assertIsNone(tracker.t6_snapshot(IP, T6_PORT + 1))
+            self.assertIsNone(tracker.t6_snapshot("127.0.0.1", 28972))
+
+    def test_stale_future_and_invalid_timestamps_are_rejected(self):
+        for age in (-11, 91):
+            with self.subTest(age=age):
+                self.assertIsNone(self.read_snapshot(now=self.NOW + age)[0])
+        for age in (-10, 90):
+            with self.subTest(age=age):
+                self.assertTrue(self.read_snapshot(now=self.NOW + age)[0]["online"])
+        for checked_at in (None, "", "yesterday", "2026-12-11T00:00:00+03:00"):
+            with self.subTest(checked_at=checked_at):
+                self.assertIsNone(self.read_snapshot(self.snapshot(checked_at=checked_at))[0])
+
+    def test_wrong_schema_identity_address_and_boolean_are_rejected(self):
+        for override in ({"schema":2}, {"schema":True}, {"schema":"1"}, {"game":"iw4x"},
+                         {"address":f"{IP}:28961"}, {"online":1}, {"online":"true"}):
+            with self.subTest(override=override):
+                self.assertIsNone(self.read_snapshot(self.snapshot(**override))[0])
+        for info in ({"gamename":"IW4", "mapname":"mp_skate"}, {}, {"sv_hostname":9}):
+            with self.subTest(info=info):
+                self.assertIsNone(self.read_snapshot(self.snapshot(info=info))[0])
+
+    def test_counts_must_be_bounded_and_consistent(self):
+        for override in ({"t6_clients":"NaN"}, {"t6_clients":"129"}, {"t6_clients":10},
+                         {"sv_maxclients":"-1"}, {"g_humanplayers":"11"},
+                         {"g_humanplayers":"8", "t6_bots":"8"}):
+            with self.subTest(override=override):
+                body = self.snapshot()
+                body["info"].update(override)
+                self.assertIsNone(self.read_snapshot(body)[0])
+        body = self.snapshot()
+        body["info"].update({"g_humanplayers":"2", "t6_bots":"8"})
+        report = self.read_snapshot(body)[0]
+        self.assertEqual(report["info"]["g_humanplayers"], "2")
+        self.assertEqual(report["info"]["t6_bots"], "8")
+
+    def test_partial_or_empty_roster_does_not_replace_reported_total(self):
+        for players in ([], [{"name":"Only returned player", "score":0, "ping":0}]):
+            with self.subTest(players=players):
+                report = self.read_snapshot(self.snapshot(players=players))[0]
+                self.assertEqual(report["info"]["t6_clients"], "10")
+                self.assertNotIn("g_humanplayers", report["info"])
+
+    def test_malformed_roster_and_inconsistent_zero_are_rejected(self):
+        for players in (None, {}, [None], [{"name":"P", "score":0}],
+                        [{"name":"P", "score":True, "ping":0}],
+                        [{"name":"P", "score":0, "ping":"0"}],
+                        [{"name":"P", "score":0, "ping":0}] * 129):
+            with self.subTest(players=players):
+                self.assertIsNone(self.read_snapshot(self.snapshot(players=players))[0])
+        body = self.snapshot()
+        body["info"]["t6_clients"] = "0"
+        self.assertIsNone(self.read_snapshot(body)[0])
+
+    def test_invalid_http_json_size_redirect_or_rtt_is_rejected(self):
+        for args in ({"raw":b"not-json"}, {"raw":b" " * 65537}, {"body":[]},
+                     {"final_url":"https://other.invalid/status.json"}, {"status":302}):
+            with self.subTest(args=list(args)):
+                self.assertIsNone(self.read_snapshot(**args)[0])
+        for rtt in (True, -1, 60001, "3"):
+            with self.subTest(rtt=rtt):
+                self.assertIsNone(self.read_snapshot(self.snapshot(rtt_ms=rtt))[0])
+        self.assertIsNone(tracker.T6NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://other.invalid"))
+
+    def test_unavailable_snapshot_uses_existing_udp_fallback(self):
+        opener = MagicMock()
+        opener.open.side_effect = OSError("unavailable")
+        with patch.object(tracker.urllib.request, "build_opener", return_value=opener), \
+                patch.object(tracker, "ask", side_effect=[(None, None),
+                    ([PREFIX+b"infoResponse", info_line(t6_info(clients="3"))], 20)]):
+            report = tracker.check(IP, T6_PORT, "t6")
+        self.assertTrue(report["online"])
+        self.assertEqual(report["info"]["t6_clients"], "3")
+        self.assertEqual(report["info"]["t6_counts_source"], "udp")
 
 
 if __name__ == "__main__":

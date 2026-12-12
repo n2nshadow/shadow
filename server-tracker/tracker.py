@@ -24,6 +24,7 @@ import secrets
 import socket
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -178,8 +179,87 @@ def t6_identity(info):
     return None if not name else name in T6_IDENTITIES
 
 
+T6_STATUS_FEEDS = {
+    ("158.69.3.22", 28962): "https://panel.xtremeidiots.net/server-status/bo2.json",
+}
+
+
+class T6NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def t6_snapshot(ip, port):
+    """Read the pinned, public status snapshot for a server that blocks remote queries."""
+    url = T6_STATUS_FEEDS.get((ip, port))
+    if not url:
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+        opener = urllib.request.build_opener(T6NoRedirect())
+        with opener.open(req, timeout=2.5) as response:
+            if response.geturl() != url or response.getcode() != 200:
+                return None
+            raw = response.read(65537)
+        if len(raw) > 65536:
+            return None
+        body = json.loads(raw)
+        if (not isinstance(body, dict) or type(body.get("schema")) is not int or body["schema"] != 1
+                or body.get("game") != "t6" or body.get("address") != f"{ip}:{port}"
+                or type(body.get("online")) is not bool):
+            return None
+        checked = datetime.strptime(body["checked_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        if not -10 <= time.time() - checked <= 90:
+            return None
+        report = {"ip": ip, "port": port, "game": "t6", "online": body["online"]}
+        if not body["online"]:
+            return report
+        source, roster = body.get("info"), body.get("players")
+        if not isinstance(source, dict) or not isinstance(roster, list) or len(roster) > 128:
+            return None
+        info = {}
+        for key in ("gamename", "sv_hostname", "mapname", "g_gametype", "fs_game"):
+            value = source.get(key, "")
+            if not isinstance(value, str) or len(value) > 1024:
+                return None
+            info[key] = value
+        if t6_identity(info) is False or not (info["sv_hostname"] or info["mapname"]):
+            return None
+        for key in ("sv_maxclients", "t6_clients", "g_humanplayers", "t6_bots"):
+            if key in source:
+                value = t6_count(source[key])
+                if value is None:
+                    return None
+                info[key] = str(value)
+        total = t6_count(info.get("t6_clients"))
+        humans, bots = t6_count(info.get("g_humanplayers")), t6_count(info.get("t6_bots"))
+        if total is not None and (sum(value or 0 for value in (humans, bots)) > total):
+            return None
+        players = []
+        for player in roster:
+            if not isinstance(player, dict) or not isinstance(player.get("name"), str) or len(player["name"]) > 256:
+                return None
+            if any(type(player.get(key)) is not int or not -(2 ** 31) <= player[key] < 2 ** 31
+                   for key in ("score", "ping")):
+                return None
+            players.append({key: player[key] for key in ("name", "score", "ping")})
+        if total == 0 and players:
+            return None
+        rtt = body.get("rtt_ms")
+        if rtt is not None and (type(rtt) is not int or not 0 <= rtt <= 60000):
+            return None
+        info["t6_counts_source"] = "local-relay"
+        report.update({"rtt_ms": rtt, "info": info, "players": players})
+        return report
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def check_t6(ip, port):
     """Query Plutonium without inferring humans or bots from roster ping values."""
+    snapshot = t6_snapshot(ip, port)
+    if snapshot is not None:
+        return snapshot
     offline = {"ip": ip, "port": port, "game": "t6", "online": False}
     # GameDig's Plutonium/Quake3 query terminates the command with NUL.
     rows, status_rtt = ask(ip, port, b"getstatus\0", tries=1, expected=b"statusResponse")
