@@ -271,5 +271,178 @@ class CoD4RegressionTests(unittest.TestCase):
             self.assertEqual(tracker.check(IP, 28984), {"ip": IP, "port": 28984, "online": False})
 
 
+T6_PORT = 28962
+
+
+def t6_info(**overrides):
+    values = {"gamename": "PT6MP", "hostname": "XI BO2", "mapname": "mp_raid",
+              "gametype": "tdm", "sv_maxclients": "18", "fs_game": "mods/shatterpoint"}
+    values.update(overrides)
+    return values
+
+
+class T6CheckTests(unittest.TestCase):
+    def run_t6(self, status=None, info=None, players=(), ip=IP, headers=(b"statusResponse", b"infoResponse")):
+        sockets = [MagicMock(), MagicMock()]
+        for sock, values, header, roster in zip(sockets, [status, info], headers, [players, ()]):
+            if values is None:
+                sock.recv.side_effect = socket.timeout()
+            else:
+                sock.recv.return_value = packet(header, values, roster)
+        with patch.object(tracker.socket, "socket", side_effect=sockets) as factory, \
+                patch.object(tracker.secrets, "token_hex", return_value=NONCE), \
+                patch.object(tracker.urllib.request, "urlopen", side_effect=AssertionError("T6 must not use HTTP")):
+            report = tracker.check(ip, T6_PORT, "t6")
+        return report, sockets, factory
+
+    def test_exact_endpoint_nul_commands_and_normalized_status(self):
+        report, sockets, _ = self.run_t6(status=t6_info(), info=t6_info(clients="2"),
+                                        players=[b'9 0 "Zero ping player"', b'-1 60 "Player"'])
+        self.assertTrue(report["online"])
+        self.assertEqual(report["game"], "t6")
+        for sock in sockets:
+            sock.connect.assert_called_once_with((IP, T6_PORT))
+            sock.close.assert_called_once()
+        sockets[0].send.assert_called_once_with(PREFIX + b"getstatus\0")
+        sockets[1].send.assert_called_once_with(PREFIX + b"getinfo " + NONCE.encode() + b"\0")
+        self.assertEqual(report["info"]["sv_hostname"], "XI BO2")
+        self.assertEqual(report["info"]["g_gametype"], "tdm")
+        self.assertEqual(report["info"]["mapname"], "mp_raid")
+        self.assertEqual(report["info"]["sv_maxclients"], "18")
+        self.assertEqual(report["info"]["fs_game"], "mods/shatterpoint")
+        self.assertEqual(report["info"]["t6_clients"], "2")
+        self.assertEqual(report["info"]["t6_counts_source"], "udp")
+        self.assertNotIn("g_humanplayers", report["info"])
+        self.assertNotIn("t6_bots", report["info"])
+        self.assertTrue(all("bot" not in p for p in report["players"]))
+        self.assertEqual(report["players"][0]["ping"], 0)
+
+    def test_getinfo_fallback_without_echoed_challenge(self):
+        report, _, _ = self.run_t6(info=t6_info(clients="7"))
+        self.assertTrue(report["online"])
+        self.assertEqual(report["info"]["t6_clients"], "7")
+        self.assertEqual(report["players"], [])
+        self.assertNotIn("g_humanplayers", report["info"])
+        self.assertNotIn("t6_bots", report["info"])
+
+    def test_rejects_supplied_mismatched_challenge(self):
+        report, _, _ = self.run_t6(info=t6_info(clients="2", challenge="old-query"))
+        self.assertFalse(report["online"])
+
+    def test_rejects_wrong_headers_or_missing_oob_prefix(self):
+        for headers in [(b"infoResponse", b"statusResponse"), (b"print", b"print")]:
+            with self.subTest(headers=headers):
+                report, _, _ = self.run_t6(status=t6_info(), info=t6_info(), headers=headers)
+                self.assertFalse(report["online"])
+        sock = MagicMock()
+        sock.recv.return_value = packet(b"statusResponse", t6_info())[4:]
+        with patch.object(tracker.socket, "socket", return_value=sock), \
+                patch.object(tracker.secrets, "token_hex", return_value=NONCE):
+            self.assertFalse(tracker.check(IP, T6_PORT, "t6")["online"])
+
+    def test_wrong_status_header_can_fall_back_to_valid_getinfo(self):
+        report, _, _ = self.run_t6(status=t6_info(), info=t6_info(clients="4"),
+                                  headers=(b"print", b"infoResponse"))
+        self.assertTrue(report["online"])
+        self.assertEqual(report["info"]["t6_clients"], "4")
+
+    def test_explicit_different_identity_is_rejected_even_on_known_endpoint(self):
+        for identity in ["IW4", "Call of Duty 4", "IW5", "unknown-game"]:
+            with self.subTest(identity=identity):
+                report, _, factory = self.run_t6(status=t6_info(gamename=identity), info=t6_info())
+                self.assertFalse(report["online"])
+                self.assertEqual(factory.call_count, 1)
+        report, _, _ = self.run_t6(status=t6_info(), info=t6_info(gamename="IW4"))
+        self.assertFalse(report["online"])
+
+    def test_registered_target_can_omit_identity_and_accept_both_t6_modes(self):
+        status = t6_info()
+        status.pop("gamename")
+        report, _, _ = self.run_t6(status=status, players=[b'1 30 "Player"'])
+        self.assertTrue(report["online"])
+        self.assertEqual(report["info"]["t6_clients"], "1")
+        self.assertNotIn("gamename", report["info"])
+        report, _, _ = self.run_t6(status=status, info=t6_info(clients="1"), ip="192.0.2.10")
+        self.assertTrue(report["online"])
+        report, _, _ = self.run_t6(status=status, ip="192.0.2.10")
+        self.assertTrue(report["online"])
+        for identity in ["PT6", "PT6MP", "PT6ZM", "T6ZM", "PlutoniumT6ZM"]:
+            with self.subTest(identity=identity):
+                report, _, _ = self.run_t6(info=t6_info(gamename=identity, clients="2"), ip="192.0.2.10")
+                self.assertTrue(report["online"])
+
+    def test_valid_status_cvar_aliases_and_nul_termination(self):
+        status = {"gamename": "T6", "sv_hostname": "XI status", "g_gametype": "ftag",
+                  "mapname": "mp_hijacked", "maxclients": "18\0"}
+        report, _, _ = self.run_t6(status=status, players=[b'2 15 "Player"\0'])
+        self.assertTrue(report["online"])
+        self.assertEqual(report["info"]["sv_hostname"], "XI status")
+        self.assertEqual(report["info"]["g_gametype"], "ftag")
+        self.assertEqual(report["info"]["sv_maxclients"], "18")
+        self.assertEqual(report["info"]["t6_clients"], "1")
+
+    def test_malformed_reported_counts_remain_unknown_without_status_roster(self):
+        for value in ["-1", "129", "100000", "1.5", "NaN", " 2", "", "two"]:
+            with self.subTest(value=value):
+                report, _, _ = self.run_t6(info=t6_info(clients=value, g_humanplayers=value, sv_maxclients=value))
+                self.assertTrue(report["online"])
+                self.assertNotIn("t6_clients", report["info"])
+                self.assertNotIn("g_humanplayers", report["info"])
+                self.assertNotIn("t6_bots", report["info"])
+                self.assertNotIn("sv_maxclients", report["info"])
+
+    def test_invalid_reported_clients_falls_back_to_complete_status_roster(self):
+        report, _, _ = self.run_t6(status=t6_info(clients="999"), players=[b'1 0 "Player"'])
+        self.assertEqual(report["info"]["t6_clients"], "1")
+        self.assertNotIn("g_humanplayers", report["info"])
+
+    def test_partial_roster_is_not_a_total_count(self):
+        report, _, _ = self.run_t6(status=t6_info(), players=[b'1 0 "Player"', b'malformed row'])
+        self.assertTrue(report["online"])
+        self.assertEqual(len(report["players"]), 1)
+        self.assertNotIn("t6_clients", report["info"])
+        self.assertNotIn("g_humanplayers", report["info"])
+
+    def test_explicit_human_count_is_preserved_without_guessed_bot_total(self):
+        report, _, _ = self.run_t6(info=t6_info(clients="12", g_humanplayers="2", bots="10", t6_bots="10"))
+        self.assertEqual(report["info"]["t6_clients"], "12")
+        self.assertEqual(report["info"]["g_humanplayers"], "2")
+        self.assertNotIn("t6_bots", report["info"])
+        report, _, _ = self.run_t6(info=t6_info(clients="2", g_humanplayers="3"))
+        self.assertNotIn("g_humanplayers", report["info"])
+
+    def test_reported_zero_clients_has_safe_zero_split(self):
+        report, _, _ = self.run_t6(info=t6_info(clients="0"))
+        self.assertEqual(report["info"]["t6_clients"], "0")
+        self.assertEqual(report["info"]["g_humanplayers"], "0")
+        self.assertEqual(report["info"]["t6_bots"], "0")
+
+    def test_map_change_does_not_reuse_previous_map_roster(self):
+        report, _, _ = self.run_t6(status=t6_info(), info=t6_info(mapname="mp_hijacked"), players=[b'1 20 "Player"'])
+        self.assertTrue(report["online"])
+        self.assertEqual(report["players"], [])
+        self.assertNotIn("t6_clients", report["info"])
+
+    def test_unanswered_or_nonrunning_endpoint_is_offline(self):
+        expected = {"ip": IP, "port": T6_PORT, "game": "t6", "online": False}
+        report, _, _ = self.run_t6()
+        self.assertEqual(report, expected)
+        report, _, _ = self.run_t6(info=t6_info(sv_running="0"))
+        self.assertEqual(report, expected)
+        report, _, _ = self.run_t6(info={"challenge": NONCE})
+        self.assertEqual(report, expected)
+
+    def test_banner_signature_tracks_total_and_explicit_human_count(self):
+        report, _, _ = self.run_t6(info=t6_info(clients="12"))
+        initial = tracker.looks(report)[1]
+        self.assertEqual(initial, "0||12||udp")
+        report["info"]["t6_clients"] = "13"
+        self.assertNotEqual(tracker.looks(report)[1], initial)
+        connected = tracker.looks(report)[1]
+        report["info"]["g_humanplayers"] = "2"
+        self.assertNotEqual(tracker.looks(report)[1], connected)
+
+
 if __name__ == "__main__":
     unittest.main()
+

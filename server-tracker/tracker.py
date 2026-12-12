@@ -70,6 +70,8 @@ def cvars(line):
 def check(ip, port, game="cod4"):
     if game == "iw4x":
         return check_iw4x(ip, port)
+    if game == "t6":
+        return check_t6(ip, port)
     lines, rtt = ask(ip, port, b"getstatus")
     if not lines or len(lines) < 2:
         return {"ip": ip, "port": port, "online": False}
@@ -150,6 +152,103 @@ def check_iw4x(ip, port):
     return {"ip": ip, "port": port, "game": "iw4x", "online": True, "rtt_ms": rtt, "info": status, "players": players}
 
 
+# Registered targets declare game=t6. Both BO2 modes may omit gamename;
+# an explicit identity still must belong to the T6 family.
+T6_IDENTITIES = frozenset({"t6", "t6mp", "t6zm", "pt6", "pt6mp", "pt6zm",
+                           "plutoniumt6", "plutoniumt6mp", "plutoniumt6zm",
+                           "blackops2", "blackopsii", "callofdutyblackops2", "callofdutyblackopsii"})
+
+
+def t6_count(value):
+    """Accept only a bounded integer count; absent/invalid is not zero."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,3}", value):
+        return None
+    count = int(value)
+    return count if count <= 128 else None
+
+
+def t6_vars(lines):
+    if not lines or len(lines) < 2 or not lines[1].startswith(b"\\"):
+        return {}
+    return cvars(lines[1].split(b"\0", 1)[0].rstrip(b"\r"))
+
+
+def t6_identity(info):
+    name = re.sub(r"[^a-z0-9]", "", info.get("gamename", "").lower())
+    return None if not name else name in T6_IDENTITIES
+
+
+def check_t6(ip, port):
+    """Query Plutonium without inferring humans or bots from roster ping values."""
+    offline = {"ip": ip, "port": port, "game": "t6", "online": False}
+    # GameDig's Plutonium/Quake3 query terminates the command with NUL.
+    rows, status_rtt = ask(ip, port, b"getstatus\0", tries=1, expected=b"statusResponse")
+    status = t6_vars(rows)
+    if t6_identity(status) is False:
+        return offline
+    nonce = secrets.token_hex(8)
+    more, info_rtt = ask(ip, port, b"getinfo " + nonce.encode() + b"\0", tries=1, expected=b"infoResponse")
+    info = t6_vars(more)
+    # Some Plutonium builds omit challenge; reject a supplied mismatch, not absence.
+    if t6_identity(info) is False or (info.get("challenge") and info["challenge"] != nonce):
+        return offline
+    if not status and not info:
+        return offline
+    if status.get("sv_running") == "0" or info.get("sv_running") == "0":
+        return offline
+
+    players = []
+    complete_roster = bool(status)
+    for row in rows[2:] if status else ():
+        row = row.split(b"\0", 1)[0].strip()
+        if not row:
+            continue
+        match = PLAYER.fullmatch(row)
+        if not match or len(players) >= 128 or len(match.group(1)) > 11 or len(match.group(2)) > 11:
+            complete_roster = False
+            continue
+        players.append({"score": int(match.group(1)), "ping": int(match.group(2)),
+                        "name": match.group(3).decode("latin-1")})
+    if status.get("mapname") and info.get("mapname") and status["mapname"] != info["mapname"]:
+        # The map changed between queries; don't attach the previous map's roster.
+        players, complete_roster = [], False
+
+    def value(*keys):
+        return next((source[key] for source in (info, status) for key in keys if source.get(key)), "")
+
+    def count(*keys):
+        return next((parsed for source in (info, status) for key in keys
+                     if (parsed := t6_count(source.get(key))) is not None), None)
+
+    result = dict(status)
+    result.update(info)
+    # Only this checker may populate the normalized count contract.
+    for key in ("g_humanplayers", "t6_clients", "t6_bots", "t6_counts_source", "sv_maxclients"):
+        result.pop(key, None)
+    result.update({"sv_hostname": value("hostname", "sv_hostname"),
+                   "g_gametype": value("gametype", "g_gametype"), "mapname": value("mapname"),
+                   "fs_game": value("fs_game"), "t6_counts_source": "udp"})
+    if not result["sv_hostname"] and not result["mapname"]:
+        return offline  # A header or challenge by itself is not a server status.
+    maximum = count("sv_maxclients", "maxclients")
+    if maximum is not None:
+        result["sv_maxclients"] = str(maximum)
+    clients = count("clients")
+    if clients is None and complete_roster:
+        clients = len(players)
+    if clients is not None:
+        result["t6_clients"] = str(clients)
+    humans = count("g_humanplayers")
+    if humans is not None and (clients is None or humans <= clients):
+        result["g_humanplayers"] = str(humans)
+    if clients == 0:
+        result.update({"g_humanplayers": "0", "t6_bots": "0"})
+        players = []
+    rtt = status_rtt if status else info_rtt
+    return {"ip": ip, "port": port, "game": "t6", "online": True, "rtt_ms": rtt,
+            "info": result, "players": players}
+
+
 _token = {"value": None, "until": 0.0}
 
 
@@ -185,6 +284,8 @@ def looks(rep):
     counts = f"{len(rep['players'])}|{i.get('g_humanplayers', '')}"
     if rep.get("game") == "iw4x":
         counts += f"|{i.get('iw4x_bots', '')}|{i.get('iw4x_counts_source', '')}"
+    if rep.get("game") == "t6":
+        counts += f"|{i.get('t6_clients', '')}|{i.get('t6_bots', '')}|{i.get('t6_counts_source', '')}"
     return f"{BANNER_STYLE}|{i.get('mapname', '')}|{i.get('g_gametype', '')}|{i.get('sv_hostname', '')}", counts
 
 
@@ -260,5 +361,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 

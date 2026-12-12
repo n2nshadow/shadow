@@ -89,6 +89,21 @@ def plain(raw):
     return re.sub(r"\^\d", "", raw or "").strip()
 
 
+def count_value(data):
+    """Use a connected total when the game does not identify human players."""
+    value = data.get("connected") if data.get("players_known") is False else data.get("players", 0)
+    return "?" if value is None else str(value)
+
+
+def count_label(data):
+    return "connected" if data.get("players_known") is False else "playing"
+
+
+def roster_label(data, live):
+    label = "PLAYERS RETURNED" if data.get("game") == "t6" else "ONLINE NOW"
+    return f"{label} · {len(data.get('online_players') or [])}" if live else label
+
+
 class Card:
     """A canvas at K times the final size with the few drawing tools the banners need."""
 
@@ -313,9 +328,9 @@ def tall(data, site):
     c.text(10, 123, mline[0], "body", 9, PAPER_MUTED)
     # the one number that matters
     if live:
-        num = str(data.get("players", 0))
+        num = count_value(data)
         nw = c.text(10, 172, num, "display", 42, ACCENT, anchor="ls")
-        c.text(10 + nw + 6, 157, f"of {data.get('max_players', 0)} playing", "body", 9, BONE)
+        c.text(10 + nw + 6, 157, f"of {data.get('max_players', 0)} {count_label(data)}", "body", 9, BONE)
         if data.get("bots"):
             c.text(10 + nw + 6, 169, f"+{data['bots']} bots", "body", 8, MUTED)
     else:
@@ -360,9 +375,9 @@ def wide(data, site):
     rx = 418
     c.d.line(((rx - 14) * K, 14 * K, (rx - 14) * K, (H - 14) * K), fill=(255, 255, 255, 22), width=K)
     if live:
-        num = str(data.get("players", 0))
+        num = count_value(data)
         nw = c.text(rx, 46, num, "display", 38, ACCENT, anchor="ls")
-        c.text(rx + nw + 6, 30, f"of {data.get('max_players', 0)} playing", "body", 9.5, BONE)
+        c.text(rx + nw + 6, 30, f"of {data.get('max_players', 0)} {count_label(data)}", "body", 9.5, BONE)
         if data.get("bots"):
             c.text(rx + nw + 6, 42, f"+{data['bots']} bots", "body", 8.5, MUTED)
     else:
@@ -394,6 +409,8 @@ def player_list(c, data, x, y, width, rows, columns=1, gap=10, row_h=14, fs=1.0)
     colw = (width - gap * (columns - 1)) / columns
     if not ordered:
         msg = "Nobody's on right now." if data.get("status") == "online" else "Not answering." if data.get("status") == "offline" else "No data yet."
+        if data.get("status") == "online" and data.get("game") == "t6" and data.get("connected") != 0:
+            msg = "Player names unavailable."
         c.text(x, y + row_h / 2, msg, "body", 8.5 * fs, FAINT, anchor="lm")
         return
     for i, p in enumerate(shown + ([None] if more > 0 else [])):
@@ -421,9 +438,9 @@ def player_list(c, data, x, y, width, rows, columns=1, gap=10, row_h=14, fs=1.0)
 
 def count_block(c, data, x, baseline, live, label, size=44):
     if live:
-        num = str(data.get("players", 0))
+        num = count_value(data)
         nw = c.text(x, baseline, num, "display", size, ACCENT, anchor="ls")
-        c.text(x + nw + 7, baseline - size * 0.36, f"of {data.get('max_players', 0)} playing", "body", 9.5, BONE)
+        c.text(x + nw + 7, baseline - size * 0.36, f"of {data.get('max_players', 0)} {count_label(data)}", "body", 9.5, BONE)
         if data.get("bots"):
             c.text(x + nw + 7, baseline - size * 0.36 + 13, f"+{data['bots']} bots", "body", 8.5, MUTED)
     else:
@@ -463,7 +480,7 @@ def large(data, site):
     c.brand(site, W - 14, y + 22, "DUTYMAPPER", 10, tracking=0.6)
     ly = y + 38
     n = len(data.get("online_players") or [])
-    c.text(x, ly, f"ONLINE NOW · {n}" if live else "ONLINE NOW", "body", 6.5, FAINT, tracking=1.2)
+    c.text(x, ly, roster_label(data, live), "body", 6.5, FAINT, tracking=1.2)
     rows = max(3, int((H - 14 - (ly + 9)) // 14))
     player_list(c, data, x - 2, ly + 9, W - x - 12, rows, columns=2)
     return c.finish()
@@ -494,7 +511,7 @@ def sidebar(data, site):
     c.text(12, 230, "LAST 24 HOURS", "body", 6.5, FAINT, tracking=1.2)
     c.sparkline((12, 240, W - 12, 268), data.get("history") or [], live)
     n = len(data.get("online_players") or [])
-    c.text(12, 284, f"ONLINE NOW · {n}" if live else "ONLINE NOW", "body", 6.5, FAINT, tracking=1.2)
+    c.text(12, 284, roster_label(data, live), "body", 6.5, FAINT, tracking=1.2)
     player_list(c, data, 10, 293, W - 20, 8)
     c.d.line((12 * K, (H - 24) * K, (W - 12) * K, (H - 24) * K), fill=(255, 255, 255, 22), width=K)
     c.text(12, H - 12, data.get("address", ""), "mono", 8.5, BONE, anchor="lm")
@@ -517,7 +534,7 @@ def micro(data, site):
     c.paper(0, 0, W, H)
     label, colour, live = status(data)
     glow_dot(c, 9, H / 2, 2.6, colour, live)
-    count = f"{data.get('players', 0)}/{data.get('max_players', 0)}" if live else ("OFF" if label == "OFFLINE" else "—")
+    count = f"{count_value(data)}/{data.get('max_players', 0)}" if live else ("OFF" if label == "OFFLINE" else "—")
     cw = c.width(count, "display", 13)
     c.text(W - 8, H / 2 + 0.5, count, "display", 13, TEAL if live else PAPER_MUTED, anchor="rm")
     name = clip(c, plain(data.get("hostname") or data.get("name") or ""), "display", 12.5, 170)
@@ -549,10 +566,10 @@ def small(data, site):
     rx = 350
     c.d.line(((rx - 12) * K, 10 * K, (rx - 12) * K, (H - 10) * K), fill=(255, 255, 255, 20), width=K)
     if live:
-        num = str(data.get("players", 0))
+        num = count_value(data)
         nw = c.text(rx, 30, num, "display", 26, ACCENT, anchor="ls")
         c.text(rx + nw + 5, 15, f"of {data.get('max_players', 0)}", "body", 8.5, BONE)
-        c.text(rx + nw + 5, 25, "playing", "body", 7.5, MUTED)
+        c.text(rx + nw + 5, 25, count_label(data), "body", 7.5, MUTED)
     else:
         c.text(rx, 28, "Offline" if label == "OFFLINE" else "No data", "display", 18, MUTED, anchor="ls")
     c.sparkline((rx, 36, W - 10, 52), data.get("history") or [], live)
@@ -641,7 +658,7 @@ def showcase(data, site):
     c.d.line((x * K, 104 * K, (W - 18) * K, 104 * K), fill=(255, 255, 255, 20), width=K)
     colw = (W - x - 18 - 16) / 2
     n = len(data.get("online_players") or [])
-    c.text(x, 116, f"ONLINE NOW · {n}" if live else "ONLINE NOW", "body", 6.5, FAINT, tracking=1.2)
+    c.text(x, 116, roster_label(data, live), "body", 6.5, FAINT, tracking=1.2)
     player_list(c, data, x - 2, 126, colw + 2, 14)
     tx = x + colw + 16
     c.text(tx, 116, "TOP PLAYERS", "body", 6.5, FAINT, tracking=1.2)
@@ -678,7 +695,7 @@ def widget(data, site):
         c.text(W - 14, 240, f"PEAK {data['peak_24h']}", "body", 7, FAINT, anchor="ra", tracking=1.3)
     c.sparkline((14, 252, W - 14, 290), data.get("history") or [], live)
     n = len(data.get("online_players") or [])
-    c.text(14, 306, f"ONLINE NOW · {n}" if live else "ONLINE NOW", "body", 7, FAINT, tracking=1.3)
+    c.text(14, 306, roster_label(data, live), "body", 7, FAINT, tracking=1.3)
     player_list(c, data, 12, 318, W - 24, 8, row_h=18, fs=1.25)
     c.text(14, 476, "TOP PLAYERS", "body", 7, FAINT, tracking=1.3)
     top_list(c, data, 12, 488, W - 24, 5, row_h=18, fs=1.25)
@@ -700,4 +717,5 @@ def draw_all(data, site):
         fn(data, site).save(buf, "PNG", optimize=True)
         out[kind] = buf.getvalue()
     return out
+
 

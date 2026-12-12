@@ -70,3 +70,19 @@ Run the mocked protocol regression checks without network access:
 cd server-tracker
 python -m unittest test_tracker -v
 ```
+
+## Plutonium T6 / Black Ops II
+
+Choose Black Ops II / Plutonium T6 when adding a server. The checker queries the
+specified UDP endpoint with Quake3-style getstatus, then getinfo where available,
+and validates response headers and any returned game identity. An unanswered
+server is reported offline and continues to be checked by the existing workflow.
+
+The site keeps BO2 artwork and future map files separate from CoD4 and IW4x.
+The BO2 game section is `/clients/t6`; custom map downloads are not enabled yet.
+
+T6 player totals are shown as connected clients when the server does not identify
+the human/bot split. Zero ping is not treated as proof that a player is a bot.
+Unknown human counts do not produce a human-player graph or leaderboard entries.
+The same distinction is used by the JSON API, embedded widgets and image banners.
+
