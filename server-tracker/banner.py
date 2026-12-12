@@ -282,6 +282,8 @@ def status(data):
 def fit(card, text, kind, sizes, width, lines=1):
     """Largest size at which text fits in `lines` lines of `width`; returns (size, [lines])."""
     words = text.split()
+    if not words:
+        return sizes[0], [""]
     for size in sizes:
         out, cur = [], ""
         for w in words:
