@@ -100,7 +100,11 @@ def count_label(data):
 
 
 def roster_label(data, live):
-    label = "PLAYERS RETURNED" if data.get("game") == "t6" else "ONLINE NOW"
+    roster = data.get("online_players") or []
+    complete = (data.get("players_known") is True and data.get("bots_known") is True
+                and data.get("connected") == len(roster)
+                and all(type(p.get("bot")) is bool for p in roster))
+    label = "PLAYERS RETURNED" if data.get("game") == "t6" and not complete else "ONLINE NOW"
     return f"{label} · {len(data.get('online_players') or [])}" if live else label
 
 

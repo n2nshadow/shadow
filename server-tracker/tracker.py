@@ -184,6 +184,21 @@ T6_STATUS_FEEDS = {
 }
 
 
+def t6_server_rules(report, complete_roster=True):
+    """Apply XI's confirmed bot naming rule only to its registered BO2 endpoint."""
+    if not report.get("online") or (report.get("ip"), report.get("port")) != ("158.69.3.22", 28962):
+        return report
+    info = dict(report["info"])
+    players = [{**player, "bot": re.sub(r"\^[0-9]", "", player["name"]).strip().casefold().startswith("[3arc]")}
+               for player in report["players"]]
+    total = t6_count(info.get("t6_clients"))
+    if (complete_roster and report.get("roster_complete") is not False
+            and report.get("roster_incomplete") is not True and total is not None and len(players) == total):
+        bots = sum(player["bot"] for player in players)
+        info.update({"g_humanplayers": str(total - bots), "t6_bots": str(bots)})
+    return {**report, "info": info, "players": players}
+
+
 class T6NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -212,6 +227,11 @@ def t6_snapshot(ip, port):
         if not -10 <= time.time() - checked <= 90:
             return None
         report = {"ip": ip, "port": port, "game": "t6", "online": body["online"]}
+        for key in ("roster_complete", "roster_incomplete"):
+            if key in body:
+                if type(body[key]) is not bool:
+                    return None
+                report[key] = body[key]
         if not body["online"]:
             return report
         source, roster = body.get("info"), body.get("players")
@@ -259,7 +279,7 @@ def check_t6(ip, port):
     """Query Plutonium without inferring humans or bots from roster ping values."""
     snapshot = t6_snapshot(ip, port)
     if snapshot is not None:
-        return snapshot
+        return t6_server_rules(snapshot)
     offline = {"ip": ip, "port": port, "game": "t6", "online": False}
     # GameDig's Plutonium/Quake3 query terminates the command with NUL.
     rows, status_rtt = ask(ip, port, b"getstatus\0", tries=1, expected=b"statusResponse")
@@ -325,8 +345,8 @@ def check_t6(ip, port):
         result.update({"g_humanplayers": "0", "t6_bots": "0"})
         players = []
     rtt = status_rtt if status else info_rtt
-    return {"ip": ip, "port": port, "game": "t6", "online": True, "rtt_ms": rtt,
-            "info": result, "players": players}
+    return t6_server_rules({"ip": ip, "port": port, "game": "t6", "online": True, "rtt_ms": rtt,
+                            "info": result, "players": players}, complete_roster=complete_roster)
 
 
 _token = {"value": None, "until": 0.0}

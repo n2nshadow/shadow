@@ -96,3 +96,11 @@ the human/bot split. Zero ping is not treated as proof that a player is a bot.
 Unknown human counts do not produce a human-player graph or leaderboard entries.
 The same distinction is used by the JSON API, embedded widgets and image banners.
 
+For XI's BO2 server at `158.69.3.22:28962`, the server owner confirmed that bot names
+start with `[3arc]`. The checker applies that rule only to this endpoint, ignoring
+name colors, surrounding whitespace and letter case. A name containing `[3arc]`
+elsewhere is not classified as a bot. Human/bot totals are calculated only when
+the returned roster matches the connected count and is not marked incomplete.
+Partial rosters retain individual bot labels without guessing the missing totals.
+The loopback status producer and other T6 servers keep their existing behavior.
+

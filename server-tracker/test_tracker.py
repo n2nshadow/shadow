@@ -313,9 +313,9 @@ class T6CheckTests(unittest.TestCase):
         self.assertEqual(report["info"]["fs_game"], "mods/shatterpoint")
         self.assertEqual(report["info"]["t6_clients"], "2")
         self.assertEqual(report["info"]["t6_counts_source"], "udp")
-        self.assertNotIn("g_humanplayers", report["info"])
-        self.assertNotIn("t6_bots", report["info"])
-        self.assertTrue(all("bot" not in p for p in report["players"]))
+        self.assertEqual(report["info"]["g_humanplayers"], "2")
+        self.assertEqual(report["info"]["t6_bots"], "0")
+        self.assertTrue(all(p["bot"] is False for p in report["players"]))
         self.assertEqual(report["players"][0]["ping"], 0)
 
     def test_getinfo_fallback_without_echoed_challenge(self):
@@ -395,7 +395,7 @@ class T6CheckTests(unittest.TestCase):
     def test_invalid_reported_clients_falls_back_to_complete_status_roster(self):
         report, _, _ = self.run_t6(status=t6_info(clients="999"), players=[b'1 0 "Player"'])
         self.assertEqual(report["info"]["t6_clients"], "1")
-        self.assertNotIn("g_humanplayers", report["info"])
+        self.assertEqual(report["info"]["g_humanplayers"], "1")
 
     def test_partial_roster_is_not_a_total_count(self):
         report, _, _ = self.run_t6(status=t6_info(), players=[b'1 0 "Player"', b'malformed row'])
@@ -443,6 +443,28 @@ class T6CheckTests(unittest.TestCase):
         report["info"]["g_humanplayers"] = "2"
         self.assertNotEqual(tracker.looks(report)[1], connected)
 
+    def test_xi_udp_fallback_uses_prefix_without_ping_heuristic(self):
+        report, _, _ = self.run_t6(status=t6_info(), info=t6_info(clients="3"),
+                                  players=[b'1 80 "^1[3ARC] Bot"', b'2 0 "Human"', b'3 0 "Name [3arc]"'])
+        self.assertEqual([player["bot"] for player in report["players"]], [True, False, False])
+        self.assertEqual(report["info"]["g_humanplayers"], "2")
+        self.assertEqual(report["info"]["t6_bots"], "1")
+
+    def test_incomplete_udp_roster_does_not_derive_split_even_if_count_matches(self):
+        report, _, _ = self.run_t6(status=t6_info(), info=t6_info(clients="1"),
+                                  players=[b'1 0 "[3arc] Bot"', b'malformed row'])
+        self.assertEqual(report["info"]["t6_clients"], "1")
+        self.assertTrue(report["players"][0]["bot"])
+        self.assertNotIn("g_humanplayers", report["info"])
+        self.assertNotIn("t6_bots", report["info"])
+
+    def test_other_t6_server_does_not_use_xi_prefix_rule(self):
+        report, _, _ = self.run_t6(status=t6_info(), info=t6_info(clients="1"),
+                                  players=[b'1 0 "[3arc] Player"'], ip="192.0.2.10")
+        self.assertNotIn("bot", report["players"][0])
+        self.assertNotIn("g_humanplayers", report["info"])
+        self.assertNotIn("t6_bots", report["info"])
+
 
 class T6SnapshotTests(unittest.TestCase):
     NOW = 1797033600
@@ -456,7 +478,8 @@ class T6SnapshotTests(unittest.TestCase):
             "info": {"gamename":"PT6MP", "sv_hostname":">XI< SHATTERPOINT", "mapname":"mp_skate",
                      "g_gametype":"tdm", "sv_maxclients":"18", "fs_game":"mods/xi_shatterpoint",
                      "t6_clients":"10", "t6_counts_source":"local-relay"},
-            "players": [{"name":f"Player {i}", "score":i, "ping":50 if i < 2 else 0} for i in range(10)],
+            "players": [{"name":f"Player {i}" if i < 2 else f"[3arc] Bot {i}",
+                         "score":i, "ping":50 if i < 2 else 0} for i in range(10)],
         }
         body.update(overrides)
         return body
@@ -474,19 +497,23 @@ class T6SnapshotTests(unittest.TestCase):
             report = tracker.t6_snapshot(IP, T6_PORT)
         return report, opener, response, build
 
-    def test_observed_local_relay_shape_preserves_unknown_human_bot_split(self):
+    def test_observed_local_relay_shape_applies_confirmed_xi_bot_rule(self):
         body = self.snapshot()
         body["info"].update({"seckey":"must-not-escape", "secid":"must-not-escape", "hostaddr":"must-not-escape"})
         report, opener, response, build = self.read_snapshot(body)
+        with patch.object(tracker, "t6_snapshot", return_value=report):
+            report = tracker.check(IP, T6_PORT, "t6")
         self.assertTrue(report["online"])
         self.assertEqual(report["rtt_ms"], 3)
         self.assertEqual(report["info"]["mapname"], "mp_skate")
         self.assertEqual(report["info"]["t6_clients"], "10")
         self.assertEqual(report["info"]["t6_counts_source"], "local-relay")
         self.assertEqual(len(report["players"]), 10)
-        for key in ("g_humanplayers", "t6_bots", "seckey", "secid", "hostaddr"):
+        for key in ("seckey", "secid", "hostaddr"):
             self.assertNotIn(key, report["info"])
-        self.assertFalse(any("bot" in player for player in report["players"]))
+        self.assertEqual(report["info"]["g_humanplayers"], "2")
+        self.assertEqual(report["info"]["t6_bots"], "8")
+        self.assertEqual(sum(player["bot"] for player in report["players"]), 8)
         request = opener.open.call_args.args[0]
         self.assertEqual(request.full_url, self.URL)
         self.assertEqual(opener.open.call_args.kwargs, {"timeout":2.5})
@@ -498,7 +525,7 @@ class T6SnapshotTests(unittest.TestCase):
             with self.subTest(online=report["online"]), \
                     patch.object(tracker, "t6_snapshot", return_value=report), \
                     patch.object(tracker, "ask", side_effect=AssertionError("fresh snapshot does not need UDP")):
-                self.assertEqual(tracker.check(IP, T6_PORT, "t6"), report)
+                self.assertEqual(tracker.check(IP, T6_PORT, "t6"), tracker.t6_server_rules(report))
 
     def test_other_addresses_have_no_snapshot_or_http_request(self):
         with patch.object(tracker.urllib.request, "build_opener", side_effect=AssertionError("not pinned")):
@@ -547,6 +574,20 @@ class T6SnapshotTests(unittest.TestCase):
                 self.assertEqual(report["info"]["t6_clients"], "10")
                 self.assertNotIn("g_humanplayers", report["info"])
 
+    def test_explicit_incomplete_flags_survive_and_prevent_derived_counts(self):
+        for flag in ({"roster_complete":False}, {"roster_incomplete":True}):
+            with self.subTest(flag=flag):
+                report = self.read_snapshot(self.snapshot(**flag))[0]
+                with patch.object(tracker, "t6_snapshot", return_value=report):
+                    result = tracker.check(IP, T6_PORT, "t6")
+                self.assertEqual(len(result["players"]), 10)
+                self.assertEqual(result["info"]["t6_clients"], "10")
+                self.assertNotIn("g_humanplayers", result["info"])
+                self.assertNotIn("t6_bots", result["info"])
+                self.assertEqual(sum(player["bot"] for player in result["players"]), 8)
+        self.assertIsNone(self.read_snapshot(self.snapshot(roster_complete="false"))[0])
+        self.assertIsNone(self.read_snapshot(self.snapshot(roster_incomplete=1))[0])
+
     def test_malformed_roster_and_inconsistent_zero_are_rejected(self):
         for players in (None, {}, [None], [{"name":"P", "score":0}],
                         [{"name":"P", "score":True, "ping":0}],
@@ -578,6 +619,52 @@ class T6SnapshotTests(unittest.TestCase):
         self.assertTrue(report["online"])
         self.assertEqual(report["info"]["t6_clients"], "3")
         self.assertEqual(report["info"]["t6_counts_source"], "udp")
+
+
+class T6ServerRuleTests(unittest.TestCase):
+    def report(self, names, total=None, **overrides):
+        report = {"ip":IP, "port":T6_PORT, "game":"t6", "online":True,
+                  "info":{"t6_clients":str(len(names) if total is None else total), "t6_counts_source":"local-relay"},
+                  "players":[{"name":name, "score":0, "ping":0} for name in names]}
+        report.update(overrides)
+        return report
+
+    def test_only_trimmed_color_stripped_case_insensitive_prefix_matches(self):
+        names = ["[3arc] Bot", " ^1[3ARC]^7 Bot ", "^1[3^2arc]Bot", "\t[3aRc] Bot",
+                 "Human [3arc]", "Human", "[3arcade]", "x[3arc]", ""]
+        original = self.report(names)
+        result = tracker.t6_server_rules(original)
+        self.assertEqual([p["bot"] for p in result["players"]], [True] * 4 + [False] * 5)
+        self.assertEqual(result["info"]["g_humanplayers"], "5")
+        self.assertEqual(result["info"]["t6_bots"], "4")
+        self.assertEqual([p["name"] for p in result["players"]], names)
+        self.assertTrue(all("bot" not in player for player in original["players"]))
+
+    def test_all_bots_stays_online_with_zero_humans(self):
+        result = tracker.t6_server_rules(self.report([f"[3arc] Bot {i}" for i in range(10)]))
+        self.assertTrue(result["online"])
+        self.assertEqual(result["info"]["t6_clients"], "10")
+        self.assertEqual(result["info"]["g_humanplayers"], "0")
+        self.assertEqual(result["info"]["t6_bots"], "10")
+        self.assertTrue(all(player["bot"] for player in result["players"]))
+
+    def test_rule_is_scoped_to_exact_public_endpoint_and_online_reports(self):
+        for override in ({"ip":"192.0.2.5"}, {"port":28963}, {"ip":"127.0.0.1", "port":28972}, {"online":False}):
+            with self.subTest(override=override):
+                original = self.report(["[3arc] Player"], **override)
+                self.assertEqual(tracker.t6_server_rules(original), original)
+                self.assertNotIn("bot", original["players"][0])
+
+    def test_partial_unknown_and_incomplete_rosters_keep_unknown_totals(self):
+        for original in [self.report(["[3arc] Bot"], total=10), self.report([], total=10),
+                         self.report(["[3arc] Bot"], info={"t6_counts_source":"local-relay"}),
+                         self.report(["[3arc] Bot"], roster_complete=False),
+                         self.report(["[3arc] Bot"], roster_incomplete=True)]:
+            with self.subTest(original=original):
+                result = tracker.t6_server_rules(original)
+                self.assertNotIn("g_humanplayers", result["info"])
+                self.assertNotIn("t6_bots", result["info"])
+                self.assertTrue(all(player["bot"] for player in result["players"]))
 
 
 if __name__ == "__main__":
