@@ -266,6 +266,33 @@ class CoD4RegressionTests(unittest.TestCase):
         self.assertEqual(report["players"][2]["score"], -2)
         self.assertEqual(report["rtt_ms"], 35)
 
+    def test_cod4x_summary_when_full_roster_is_lost(self):
+        data = {"hostname": "^1XI", "gametype": "ftag", "mapname": "mp_compact",
+                "sv_maxclients": "40", "clients": "38", "g_humanplayers": "38", "challenge": NONCE}
+        reply = packet(b"infoResponse", data).split(b"\n")
+        with patch.object(tracker.secrets, "token_hex", return_value=NONCE), \
+                patch.object(tracker, "ask", side_effect=[(None, None), (reply, 34)]) as ask:
+            result = tracker.check(IP, PORT)
+        ask.assert_called_with(IP, PORT, b"getinfo " + NONCE.encode() + b"\n",
+                               expected=b"infoResponse", challenge=NONCE)
+        self.assertTrue(result["online"])
+        self.assertEqual(result["players"], [])
+        self.assertEqual(result["info"]["sv_hostname"], "^1XI")
+        self.assertEqual(result["info"]["g_gametype"], "ftag")
+        self.assertEqual(result["info"]["mapname"], "mp_compact")
+        self.assertEqual(result["rtt_ms"], 34)
+        self.assertEqual(tracker.looks(result)[1], "38|38|getinfo")
+
+    def test_cod4x_summary_rejects_missing_or_contradictory_counts(self):
+        valid = {"hostname": "XI", "gametype": "ftag", "mapname": "mp_compact",
+                 "sv_maxclients": "40", "clients": "12", "g_humanplayers": "2"}
+        for key, value in [("mapname", ""), ("g_humanplayers", "13"), ("clients", "41"),
+                           ("sv_maxclients", "999"), ("g_humanplayers", ""), ("clients", "-1")]:
+            reply = packet(b"infoResponse", {**valid, key: value}).split(b"\n")
+            with self.subTest(key=key, value=value), \
+                    patch.object(tracker, "ask", side_effect=[(None, None), (reply, 20)]):
+                self.assertFalse(tracker.check(IP, PORT)["online"])
+
     def test_cod4_timeout_stays_offline(self):
         with patch.object(tracker, "ask", return_value=(None, None)):
             self.assertEqual(tracker.check(IP, 28984), {"ip": IP, "port": 28984, "online": False})
@@ -337,7 +364,8 @@ class T6CheckTests(unittest.TestCase):
                 self.assertFalse(report["online"])
         sock = MagicMock()
         sock.recv.return_value = packet(b"statusResponse", t6_info())[4:]
-        with patch.object(tracker.socket, "socket", return_value=sock), \
+        with patch.object(tracker, "t6_snapshot", return_value=None), \
+                patch.object(tracker.socket, "socket", return_value=sock), \
                 patch.object(tracker.secrets, "token_hex", return_value=NONCE):
             self.assertFalse(tracker.check(IP, T6_PORT, "t6")["online"])
 

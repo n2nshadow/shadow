@@ -68,15 +68,45 @@ def cvars(line):
     return dict(zip(fields[0::2], fields[1::2]))
 
 
+def cod4x_summary(ip, port):
+    """A compact CoD4x reply can survive when the much larger roster is lost."""
+    offline = {"ip": ip, "port": port, "online": False}
+    nonce = secrets.token_hex(8)
+    lines, rtt = ask(ip, port, b"getinfo " + nonce.encode() + b"\n",
+                     expected=b"infoResponse", challenge=nonce)
+    if not lines or len(lines) < 2:
+        return offline
+    raw = cvars(lines[1])
+    if not all(raw.get(k, "").strip() for k in ("mapname", "gametype", "hostname")):
+        return offline
+    counts = [raw.get(k, "") for k in ("g_humanplayers", "clients", "sv_maxclients")]
+    if not all(re.fullmatch(r"[0-9]{1,3}", n) for n in counts):
+        return offline
+    humans, connected, capacity = map(int, counts)
+    if not (humans <= connected <= capacity <= 128 and capacity > 0):
+        return offline
+    # The site needs totals and the map, never placeholder players or old scores.
+    info = {"mapname": raw["mapname"], "g_gametype": raw["gametype"],
+            "sv_hostname": raw["hostname"], "sv_maxclients": str(capacity),
+            "g_humanplayers": str(humans), "cod4x_clients": str(connected),
+            "cod4x_counts_source": "getinfo", "shortversion": raw.get("shortversion", "")}
+    return {"ip": ip, "port": port, "game": "cod4", "online": True,
+            "rtt_ms": rtt, "info": info, "players": []}
+
+
 def check(ip, port, game="cod4"):
     if game == "iw4x":
         return check_iw4x(ip, port)
     if game == "t6":
         return check_t6(ip, port)
     lines, rtt = ask(ip, port, b"getstatus")
-    if not lines or len(lines) < 2:
-        return {"ip": ip, "port": port, "online": False}
+    if not lines or len(lines) < 2 or lines[0] != b"\xff\xff\xff\xffstatusResponse" or not lines[1]:
+        return cod4x_summary(ip, port)
     info = cvars(lines[1])
+    if not info.get("mapname"):
+        return cod4x_summary(ip, port)
+    info.pop("cod4x_counts_source", None)
+    info.pop("cod4x_clients", None)
     players = []
     for line in lines[2:]:
         m = PLAYER.match(line.strip())
@@ -382,6 +412,8 @@ def looks(rep):
         return f"{BANNER_STYLE}|offline", ""
     i = rep["info"]
     counts = f"{len(rep['players'])}|{i.get('g_humanplayers', '')}"
+    if i.get("cod4x_counts_source") == "getinfo" and rep.get("game") == "cod4":
+        counts = f"{i['cod4x_clients']}|{i['g_humanplayers']}|getinfo"
     if rep.get("game") == "iw4x":
         counts += f"|{i.get('iw4x_bots', '')}|{i.get('iw4x_counts_source', '')}"
     if rep.get("game") == "t6":
@@ -432,6 +464,8 @@ def main():
             reports = list(pool.map(lambda s: check(s["ip"], int(s["port"]), s.get("game", "cod4")), servers))
         for rep in reports:
             state = f"{len(rep['players'])} connected, {rep['info'].get('mapname')}" if rep["online"] else "no answer"
+            if rep.get("game") == "cod4" and rep.get("info", {}).get("cod4x_counts_source") == "getinfo":
+                state = f"{rep['info']['cod4x_clients']} connected, {rep['info']['mapname']} (getinfo only)"
             print(f"[{n + 1}/{ROUNDS}] {rep['ip']}:{rep['port']}: {state}")
         if DRY:
             print(json.dumps(reports, indent=1)[:3000])

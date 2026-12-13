@@ -100,6 +100,8 @@ def count_label(data):
 
 
 def roster_label(data, live):
+    if live and data.get("game") == "cod4" and data.get("roster_complete") is False:
+        return "ONLINE NOW"
     roster = data.get("online_players") or []
     complete = (data.get("players_known") is True and data.get("bots_known") is True
                 and data.get("connected") == len(roster)
@@ -415,7 +417,10 @@ def player_list(c, data, x, y, width, rows, columns=1, gap=10, row_h=14, fs=1.0)
     colw = (width - gap * (columns - 1)) / columns
     if not ordered:
         msg = "Nobody's on right now." if data.get("status") == "online" else "Not answering." if data.get("status") == "offline" else "No data yet."
-        if data.get("status") == "online" and data.get("game") == "t6" and data.get("connected") != 0:
+        if data.get("status") == "online" and (
+            (data.get("game") == "t6" and data.get("connected") != 0)
+            or (data.get("game") == "cod4" and data.get("roster_complete") is False)
+        ):
             msg = "Player names unavailable."
         c.text(x, y + row_h / 2, msg, "body", 8.5 * fs, FAINT, anchor="lm")
         return
