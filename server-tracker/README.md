@@ -104,3 +104,11 @@ the returned roster matches the connected count and is not marked incomplete.
 Partial rosters retain individual bot labels without guessing the missing totals.
 The loopback status producer and other T6 servers keep their existing behavior.
 
+
+## Plutonium T4 / World at War
+
+Choose World at War / Plutonium T4 when adding a server. The checker asks the game
+endpoint directly (getstatus with a nonce) and checks the returned game name. Bots
+answer with ping 999, which is how the site tells them from people. If the server is
+up but its player list does not arrive, that round is skipped, so the site keeps the
+last state instead of showing the server as offline or empty.

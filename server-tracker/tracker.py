@@ -99,6 +99,8 @@ def check(ip, port, game="cod4"):
         return check_iw4x(ip, port)
     if game == "t6":
         return check_t6(ip, port)
+    if game == "t4":
+        return check_t4(ip, port)
     lines, rtt = ask(ip, port, b"getstatus")
     if not lines or len(lines) < 2 or lines[0] != b"\xff\xff\xff\xffstatusResponse" or not lines[1]:
         return cod4x_summary(ip, port)
@@ -181,6 +183,40 @@ def check_iw4x(ip, port):
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         pass  # UDP still provides honest availability and active player counts.
     return {"ip": ip, "port": port, "game": "iw4x", "online": True, "rtt_ms": rtt, "info": status, "players": players}
+
+
+# World at War on Plutonium says PT4MP; the 2008 game says its full title.
+T4_IDENTITIES = frozenset({"t4", "t4mp", "t4sp", "pt4", "pt4mp", "pt4sp", "callofdutyworldatwar"})
+
+
+def check_t4(ip, port):
+    """World at War (Plutonium T4). The roster marks bots with ping 999, like stock CoD4; the site reads that.
+
+    Returns None when the server is up but its player list didn't arrive: a full server's reply is
+    large enough to get lost on the way, and that must not be reported as offline or as empty.
+    """
+    offline = {"ip": ip, "port": port, "game": "t4", "online": False}
+
+    def mine(values):
+        name = re.sub(r"[^a-z0-9]", "", values.get("gamename", "").lower())
+        return not name or name in T4_IDENTITIES
+
+    nonce = secrets.token_hex(8)
+    rows, rtt = ask(ip, port, b"getstatus " + nonce.encode(), tries=3, expected=b"statusResponse", challenge=nonce)
+    if not rows:
+        nonce = secrets.token_hex(8)
+        more, _ = ask(ip, port, b"getinfo " + nonce.encode(), expected=b"infoResponse", challenge=nonce)
+        info = cvars(more[1]) if more else {}
+        return None if info.get("mapname") and mine(info) else offline
+    info = cvars(rows[1])
+    if not info.get("mapname") or not mine(info):
+        return offline
+    players = []
+    for row in rows[2:]:
+        m = PLAYER.match(row.strip())
+        if m and len(players) < 128:
+            players.append({"score": int(m.group(1)), "ping": int(m.group(2)), "name": m.group(3).decode("latin-1")})
+    return {"ip": ip, "port": port, "game": "t4", "online": True, "rtt_ms": rtt, "info": info, "players": players}
 
 
 # Registered targets declare game=t6. Both BO2 modes may omit gamename;
@@ -418,6 +454,8 @@ def looks(rep):
         counts += f"|{i.get('iw4x_bots', '')}|{i.get('iw4x_counts_source', '')}"
     if rep.get("game") == "t6":
         counts += f"|{i.get('t6_clients', '')}|{i.get('t6_bots', '')}|{i.get('t6_counts_source', '')}"
+    if rep.get("game") == "t4":  # a bot swapped for a person keeps the total the same
+        counts += f"|{sum(p['ping'] != 999 for p in rep['players'])}"
     return f"{BANNER_STYLE}|{i.get('mapname', '')}|{i.get('g_gametype', '')}|{i.get('sv_hostname', '')}", counts
 
 
@@ -462,6 +500,10 @@ def main():
             time.sleep(max(0.0, start + n * GAP - time.monotonic()))
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
             reports = list(pool.map(lambda s: check(s["ip"], int(s["port"]), s.get("game", "cod4")), servers))
+        for s, rep in zip(servers, reports):
+            if rep is None:
+                print(f"[{n + 1}/{ROUNDS}] {s['ip']}:{s['port']}: up, but its player list didn't arrive; keeping the last state")
+        reports = [rep for rep in reports if rep is not None]
         for rep in reports:
             state = f"{len(rep['players'])} connected, {rep['info'].get('mapname')}" if rep["online"] else "no answer"
             if rep.get("game") == "cod4" and rep.get("info", {}).get("cod4x_counts_source") == "getinfo":

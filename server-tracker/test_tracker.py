@@ -298,6 +298,48 @@ class CoD4RegressionTests(unittest.TestCase):
             self.assertEqual(tracker.check(IP, 28984), {"ip": IP, "port": 28984, "online": False})
 
 
+class T4CheckTests(unittest.TestCase):
+    """World at War on Plutonium T4: replies as server 158.69.3.22:28963 sends them."""
+    STATUS = {"fs_game": "mods/mp_xi_freezetag", "g_gametype": "tdm", "gamename": "PT4MP", "mapname": "mp_deadline",
+              "shortversion": "r5417", "sv_hostname": ">XI< SHATTERPOINT", "sv_maxclients": "42", "challenge": NONCE}
+    INFO = {"challenge": NONCE, "hostname": ">XI< SHATTERPOINT", "mapname": "mp_deadline", "sv_maxclients": "42", "gametype": "tdm"}
+
+    def run_t4(self, status, info=None):
+        replies = [(packet(b"statusResponse", *status).split(b"\n"), 41) if status else (None, None),
+                   (packet(b"infoResponse", info).split(b"\n"), 40) if info else (None, None)]
+        with patch.object(tracker.secrets, "token_hex", return_value=NONCE), \
+                patch.object(tracker, "ask", side_effect=replies) as ask:
+            return tracker.check(IP, 28963, "t4"), ask
+
+    def test_roster_with_people_and_bots(self):
+        report, ask = self.run_t4((self.STATUS, [b'5 48 "^1Player"', b'0 999 "bot0"', b'0 0 "Local"']))
+        ask.assert_called_once_with(IP, 28963, b"getstatus " + NONCE.encode(), tries=3,
+                                    expected=b"statusResponse", challenge=NONCE)
+        self.assertEqual((report["game"], report["online"], report["rtt_ms"]), ("t4", True, 41))
+        self.assertEqual(report["info"]["mapname"], "mp_deadline")
+        self.assertEqual([p["ping"] for p in report["players"]], [48, 999, 0])
+        self.assertEqual(tracker.looks(report)[1], "3||2")
+
+    def test_empty_server_is_online(self):
+        report, _ = self.run_t4((self.STATUS,))
+        self.assertTrue(report["online"])
+        self.assertEqual(report["players"], [])
+
+    def test_other_games_are_not_world_at_war(self):
+        for name in ("PT6MP", "Call of Duty 4", "IW4"):
+            with self.subTest(name=name):
+                report, _ = self.run_t4(({**self.STATUS, "gamename": name},))
+                self.assertFalse(report["online"])
+        report, _ = self.run_t4(({**self.STATUS, "gamename": "Call of Duty: World at War"},))
+        self.assertTrue(report["online"])
+
+    def test_lost_roster_is_neither_offline_nor_empty(self):
+        self.assertIsNone(self.run_t4(None, self.INFO)[0])
+
+    def test_no_answer_is_offline(self):
+        self.assertEqual(self.run_t4(None)[0], {"ip": IP, "port": 28963, "game": "t4", "online": False})
+
+
 T6_PORT = 28962
 
 
